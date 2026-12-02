@@ -4,30 +4,21 @@
       "application/json": {
         "additionalProperties": false,
         "properties": {
+          "displayName": {
+            "type": "string"
+          },
           "email": {
             "type": "string"
           },
           "ownerEmail": {
             "type": "string"
           },
-          "world": {
-            "additionalProperties": false,
-            "properties": {
-              "displayName": {
-                "type": "string"
-              },
-              "region": {
-                "type": "string"
-              }
-            },
-            "required": [
-              "displayName"
-            ],
-            "type": "object"
+          "region": {
+            "type": "string"
           }
         },
         "required": [
-          "world"
+          "displayName"
         ],
         "type": "object"
       }
