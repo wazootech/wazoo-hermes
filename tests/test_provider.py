@@ -225,7 +225,7 @@ class TestProvisioning(unittest.TestCase):
             world_id, token = wz._provision("https://api.test", "wzp_key", "hermes main")
         self.assertEqual((world_id, token), ("w_new", "wzw_new"))
         body1 = json.loads(s.calls[0][2])
-        self.assertEqual(body1["world"]["displayName"], "Hermes hermes main")
+        self.assertEqual(body1, {"displayName": "Hermes hermes main", "region": "auto"})
 
     def test_lazy_provision_on_first_tool_call(self):
         p = wz.WazooMemoryProvider()

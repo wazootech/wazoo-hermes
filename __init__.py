@@ -136,7 +136,7 @@ def _provision(control_url: str, platform_token: str, agent_label: str) -> tuple
     """Create a world and mint a world token. Returns (world_id, world_token)."""
     safe = re.sub(r"[^a-zA-Z0-9_-]", "-", agent_label)[:40] or "agent"
     created = _http_json(f"{control_url}/v1/worlds", method="POST", token=platform_token,
-                         body={"world": {"displayName": f"Hermes {agent_label}", "region": "auto"}})
+                         body={"displayName": f"Hermes {agent_label}", "region": "auto"})
     world_id = (created or {}).get("world", {}).get("id")
     if not world_id:
         raise RuntimeError("Wazoo provisioning returned no world id")
