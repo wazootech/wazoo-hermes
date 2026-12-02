@@ -27,7 +27,19 @@ From the [Hermes plugin catalog](https://hermes-agent.nousresearch.com/marketpla
 hermes plugins install wazoo
 ```
 
-Or from this repository at a pinned commit.
+The catalog lists a version that Hermes maintainers have reviewed, so it can be
+behind this repository. To get the latest version, install from here instead:
+
+```
+hermes plugins install wazootech/wazoo-hermes
+```
+
+Hermes warns that this source is unreviewed. `hermes plugins update wazoo` then
+pulls the latest commit on `main`.
+
+To switch from the catalog version, run `hermes plugins remove wazoo` first, and
+`hermes memory setup wazoo` after installing. Your world and its memories stay
+as they are.
 
 ## Setup
 
