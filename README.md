@@ -2,7 +2,7 @@
 
 A [memory provider plugin](https://hermes-agent.nousresearch.com/docs/developer-guide/memory-provider-plugin)
 for Hermes Agent. Stores the agent's cross-session knowledge in a
-[Wazoo](https://wazoo.dev) world: typed memories in an RDF graph, hybrid search
+[Wazoo](https://wazoo.dev) world: typed memories in an RDF graph, text search
 for recall, SPARQL for structural questions.
 
 ## What Hermes gets
@@ -10,7 +10,7 @@ for recall, SPARQL for structural questions.
 | Surface | What it does |
 | --- | --- |
 | Prefetch recall | Before each turn, the provider searches the world and injects the top results as a context block (background recall, cached; trivial prompts skip the round trip). |
-| `wazoo_search` | Hybrid keyword + vector search over the world's memory. |
+| `wazoo_search` | Keyword search over the world's memory. Adds vector search when the world has [embeddings set up](https://docs.wazoo.dev/guides/byok-embeddings). |
 | `wazoo_sparql` | SPARQL 1.1 SELECT against the graph, for lists, relations and counts. |
 | `wazoo_remember` | Save one typed memory: decision, preference, person, project, finding, correction. Corrections carry the statement they supersede. Statements that look like tokens or keys are refused by the tool. |
 | `wazoo_memories` | Recent memories by kind, newest first. |
@@ -21,7 +21,7 @@ no-op): the world holds curated typed facts, not raw conversation.
 
 ## Install
 
-From the Hermes plugin catalog (once listed):
+From the [Hermes plugin catalog](https://hermes-agent.nousresearch.com/marketplace/wazoo):
 
 ```
 hermes plugins install wazoo
