@@ -8,6 +8,7 @@ hybrid search for recall, and SPARQL for structural questions.
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import logging
 import os
@@ -28,6 +29,7 @@ logger = logging.getLogger(__name__)
 DEFAULT_DATA_URL = "https://data.wazoo.dev"
 DEFAULT_CONTROL_URL = "https://api.wazoo.dev"
 VOCAB = "https://wazoo.dev/vocab#"
+MAX_RETRY_AFTER_SECONDS = 5.0  # cap on how long a busy server can make a call wait
 
 MEMORY_KINDS = ("decision", "preference", "person", "project", "finding", "correction")
 
@@ -100,9 +102,43 @@ def _http_json(url: str, *, method: str = "GET", token: str = "", body: Any = No
         data = json.dumps(body).encode("utf-8")
         headers["Content-Type"] = "application/json"
     req = _urlrequest.Request(url, data=data, headers=headers, method=method)
+    try:
+        return _urlopen_json(req, timeout)
+    except HTTPError as exc:
+        payload = exc.read()
+        if not _is_server_busy(exc.code, payload):
+            raise HTTPError(exc.url, exc.code, exc.msg, exc.headers, io.BytesIO(payload)) from exc
+        # worlds-api answers SERVER_BUSY before the request runs, so one resend is safe.
+        time.sleep(_retry_after_seconds(exc.headers.get("Retry-After") if exc.headers else None))
+    return _urlopen_json(req, timeout)
+
+
+def _urlopen_json(req: _urlrequest.Request, timeout: float) -> Any:
     with _urlrequest.urlopen(req, timeout=timeout) as res:
         payload = res.read()
     return json.loads(payload) if payload else None
+
+
+def _is_server_busy(code: int, payload: bytes) -> bool:
+    """Whether a response is worlds-api's 503 SERVER_BUSY: every slot was taken and nothing ran."""
+    if code != 503:
+        return False
+    try:
+        error = json.loads(payload).get("error")
+    except (ValueError, AttributeError):
+        return False
+    return isinstance(error, dict) and error.get("code") == "SERVER_BUSY"
+
+
+def _retry_after_seconds(value: str | None) -> float:
+    """Seconds in a Retry-After header, capped at MAX_RETRY_AFTER_SECONDS; 1 when missing or unreadable."""
+    try:
+        seconds = float(value) if value else 1.0
+    except ValueError:
+        return 1.0
+    if seconds != seconds:  # NaN
+        return 1.0
+    return min(max(seconds, 0.0), MAX_RETRY_AFTER_SECONDS)
 
 
 def _p(description: str, type_: str = "string", **extra) -> dict:
