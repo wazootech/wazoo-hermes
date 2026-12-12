@@ -183,6 +183,59 @@
                 "chunks"
               ],
               "type": "object"
+            },
+            "warningCount": {
+              "type": "integer"
+            },
+            "warnings": {
+              "items": {
+                "allOf": [
+                  {
+                    "properties": {
+                      "constraint": {
+                        "type": "string"
+                      },
+                      "focusNode": {
+                        "type": "string"
+                      },
+                      "message": {
+                        "type": "string"
+                      },
+                      "path": {
+                        "type": "string"
+                      },
+                      "shape": {
+                        "type": "string"
+                      },
+                      "value": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "focusNode",
+                      "constraint",
+                      "message"
+                    ],
+                    "type": "object"
+                  },
+                  {
+                    "properties": {
+                      "severity": {
+                        "enum": [
+                          "Warning",
+                          "Info"
+                        ],
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "severity"
+                    ],
+                    "type": "object"
+                  }
+                ]
+              },
+              "type": "array"
             }
           },
           "required": [
