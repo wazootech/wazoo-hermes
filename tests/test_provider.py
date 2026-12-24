@@ -164,14 +164,15 @@ class TestSearchAndSparql(unittest.TestCase):
     def test_memories_filters_by_kind(self):
         p = make_provider()
         s = _Scripted([("/sparql", {"head": {"vars": ["kind"]},
-                                    "results": {"bindings": [{"kind": {"value": "https://wazoo.dev/vocab#decision"},
+                                    "results": {"bindings": [{"kind": {"value": "decision"},
                                                               "statement": {"value": "s"},
                                                               "when": {"value": "2026-11-04T00:00:00Z"}}]}})])
         with mock.patch.object(wz._urlrequest, "urlopen", s):
             out = json.loads(p.handle_tool_call("wazoo_memories", {"kind": "decision"}))
         self.assertEqual(out["memories"][0]["kind"], "decision")
-        query_sent = s.calls[0][2]
-        self.assertIn("FILTER(?kind = wz:decision)", json.loads(query_sent)["query"])
+        query = json.loads(s.calls[0][2])["query"]
+        self.assertIn("<https://wazoo.dev/vocab#decision>", query)
+        self.assertNotIn("preference", query)
 
 
 class TestHooks(unittest.TestCase):

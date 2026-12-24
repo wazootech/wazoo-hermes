@@ -16,7 +16,7 @@ import re
 import threading
 import time
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, NamedTuple
 from urllib import request as _urlrequest
 from urllib.error import HTTPError, URLError
 
@@ -32,6 +32,28 @@ VOCAB = "https://wazoo.dev/vocab#"
 MAX_RETRY_AFTER_SECONDS = 5.0  # cap on how long a busy server can make a call wait
 
 MEMORY_KINDS = ("decision", "preference", "person", "project", "finding", "correction")
+
+
+class _Terms(NamedTuple):
+    """The IRIs that one vocabulary uses for a memory."""
+
+    kinds: dict[str, str]  # memory kind -> class
+    text: str
+    recorded: str
+    text_var: str  # where _memories_query binds the text: ?new wins over ?old
+
+
+def _shared_terms(schema_org: str) -> _Terms:
+    kinds = {kind: f"https://schema.wazoo.dev/{kind.capitalize()}Memory" for kind in MEMORY_KINDS}
+    return _Terms(kinds, f"{schema_org}text", f"{schema_org}dateCreated", "?new")
+
+
+# The plugin writes OLD_TERMS and reads both. The shared vocabulary is
+# https://schema.wazoo.dev/, and schema.org asks readers to accept http and https.
+OLD_TERMS = _Terms({kind: f"{VOCAB}{kind}" for kind in MEMORY_KINDS},
+                   f"{VOCAB}statement", f"{VOCAB}recordedAt", "?old")
+READ_TERMS = (OLD_TERMS, _shared_terms("https://schema.org/"), _shared_terms("http://schema.org/"))
+TEXT_PREDICATES = frozenset(terms.text for terms in READ_TERMS)
 
 SECRET_PATTERNS = (
     re.compile(r"\bwzp_[A-Za-z0-9_]+\b"),
@@ -91,6 +113,41 @@ def _memory_turtle(kind: str, statement: str, supersedes: str | None = None) -> 
         lines.append(f'  wz:supersedesStatement "{_turtle_escape(supersedes)}" ;')
     lines.append(f'  wz:recordedAt "{now}"^^xsd:dateTime .')
     return "\n".join(lines) + "\n"
+
+
+def _memories_query(kind: str, limit: int) -> str:
+    """List memories stored in old or new terms, newest first, each one once.
+
+    A memory can hold both: a converted one that an older plugin saved again.
+    Its new text and its latest date win. Each branch must keep the type next to
+    the text, or Worlds builds a row for every schema:text in the world. A
+    property path (old|new) is worse: Worlds walks the whole graph for it.
+    """
+    branches = []
+    for terms in READ_TERMS:
+        facts = f"<{terms.text}> {terms.text_var} ; <{terms.recorded}> ?date ."
+        if kind in MEMORY_KINDS:  # a named class is a lookup; ?type reads the type of everything
+            branches.append(f'{{ ?m a <{terms.kinds[kind]}> ; {facts} BIND("{kind}" AS ?kind) }}')
+        else:
+            types = " ".join(f'(<{iri}> "{name}")' for name, iri in terms.kinds.items())
+            branches.append(f"{{ VALUES (?type ?kind) {{ {types} }} ?m a ?type ; {facts} }}")
+    return ("SELECT ?kind (COALESCE(MAX(?new), MAX(?old)) AS ?statement) (MAX(?date) AS ?when) WHERE {\n"
+            + "\nUNION ".join(branches)
+            + f"\n}} GROUP BY ?m ?kind ORDER BY DESC(?when) LIMIT {limit}")
+
+
+def _search_results(data: Any) -> list[dict]:
+    """Search results, with a memory's text once when it is stored in old and new terms."""
+    seen: set[tuple] = set()
+    results = []
+    for result in (data or {}).get("results") or []:
+        if result.get("predicate") in TEXT_PREDICATES:
+            key = (result.get("subject"), result.get("content"))
+            if key in seen:
+                continue
+            seen.add(key)
+        results.append(result)
+    return results
 
 
 def _http_json(url: str, *, method: str = "GET", token: str = "", body: Any = None, timeout: float = 15.0) -> Any:
@@ -155,7 +212,12 @@ _SCHEMAS = (
             {"query": _p("What to search for."),
              "top_k": _p("Max results (default: 5, max: 25).", "integer", minimum=1, maximum=25)},
             ("query",)),
-    _schema("wazoo_sparql", "Run a SPARQL 1.1 SELECT query against the world's graph. Use for structural questions: lists, relations, counts. Prefix wz: is <https://wazoo.dev/vocab#>.",
+    _schema("wazoo_sparql", "Run a SPARQL 1.1 SELECT query against the world's graph. Use for structural questions: lists, relations, counts. "
+            "Memories are stored in old or new terms, so match both with UNION, never with a property path (a|b), which is slow. "
+            "Old: ?m a wz:decision ; wz:statement ?text ; wz:recordedAt ?when. "
+            "New: ?m a wazoo:DecisionMemory ; schema:text ?text ; schema:dateCreated ?when. The other kinds follow the same pattern. "
+            "A correction has the outdated text in wz:supersedesStatement (old), or points to the outdated memory with dcterms:replaces (new). "
+            "Prefixes: wz: <https://wazoo.dev/vocab#>, wazoo: <https://schema.wazoo.dev/>, schema: <https://schema.org/>, dcterms: <http://purl.org/dc/terms/>.",
             {"query": _p("A SPARQL SELECT query.")}, ("query",)),
     _schema("wazoo_remember", "Save one memory to the world, filed by kind: decision, preference, person, project, finding, or correction. Save only stated facts, never inferred preferences; never secrets. For a correction, set supersedes to the outdated statement.",
             {"kind": _p("What kind of memory this is.", enum=list(MEMORY_KINDS)),
@@ -369,7 +431,7 @@ class WazooMemoryProvider(MemoryProvider):
         def fetch() -> tuple[str, int]:
             data = _http_json(f"{data_url}/worlds/{world_id}/search", method="POST", token=token,
                               body={"query": query[:512], "limit": 5})
-            results = (data or {}).get("results") or []
+            results = _search_results(data)
             lines = []
             for r in results[:5]:
                 text = r.get("content") or ""
@@ -409,7 +471,7 @@ class WazooMemoryProvider(MemoryProvider):
             try:
                 data = _http_json(f"{self._data_url}/worlds/{self._world_id}/search", method="POST",
                                   token=self._world_token, body={"query": query[:512], "limit": 5}, timeout=6.0)
-                results = (data or {}).get("results") or []
+                results = _search_results(data)
                 lines = [f"- {r.get('content')}" for r in results[:5] if r.get("content")]
                 text, count = ("\n".join(lines), len(lines)) if lines else ("", 0)
             except Exception as exc:
@@ -464,7 +526,7 @@ class WazooMemoryProvider(MemoryProvider):
             data = _http_json(f"{self._data_url}/worlds/{self._world_id}/search", method="POST",
                               token=self._world_token, body={"query": query, "limit": top_k})
             results = [{"content": r.get("content"), "subject": r.get("subject"), "score": r.get("score")}
-                       for r in (data or {}).get("results") or []]
+                       for r in _search_results(data)]
             return {"results": results}
 
         if tool_name == "wazoo_sparql":
@@ -493,14 +555,10 @@ class WazooMemoryProvider(MemoryProvider):
         if tool_name == "wazoo_memories":
             kind = str(args.get("kind", "")).strip()
             limit = max(1, min(int(args.get("limit", 20) or 20), 100))
-            kind_filter = f"FILTER(?kind = wz:{kind})" if kind in MEMORY_KINDS else ""
-            query = (f"PREFIX wz: <{VOCAB}>\nSELECT ?kind ?statement ?when WHERE {{ "
-                     f"?m a ?kind ; wz:statement ?statement ; wz:recordedAt ?when . {kind_filter} }} "
-                     f"ORDER BY DESC(?when) LIMIT {limit}")
             data = _http_json(f"{self._data_url}/worlds/{self._world_id}/sparql", method="POST",
-                              token=self._world_token, body={"query": query})
+                              token=self._world_token, body={"query": _memories_query(kind, limit)})
             bindings = (data or {}).get("results", {}).get("bindings") or []
-            rows = [{"kind": b.get("kind", {}).get("value", "").rsplit("#", 1)[-1],
+            rows = [{"kind": b.get("kind", {}).get("value"),
                      "statement": b.get("statement", {}).get("value"),
                      "recorded_at": b.get("when", {}).get("value")} for b in bindings]
             return {"memories": rows}
