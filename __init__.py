@@ -7,16 +7,20 @@ hybrid search for recall, and SPARQL for structural questions.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import io
 import json
 import logging
 import os
 import re
+import stat
+import tempfile
 import threading
 import time
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, NamedTuple
+from typing import Any, Callable, Iterator, NamedTuple
 from urllib import request as _urlrequest
 from urllib.error import HTTPError, URLError
 
@@ -24,12 +28,23 @@ from agent.memory_provider import MemoryProvider, RecallStatus, spawn_context_th
 from agent.secret_scope import get_secret
 from tools.registry import tool_error
 
+try:
+    import fcntl
+except ImportError:  # Windows
+    fcntl = None
+    import msvcrt
+
 logger = logging.getLogger(__name__)
 
 DEFAULT_DATA_URL = "https://data.wazoo.dev"
 DEFAULT_CONTROL_URL = "https://api.wazoo.dev"
 VOCAB = "https://wazoo.dev/vocab#"
 MAX_RETRY_AFTER_SECONDS = 5.0  # cap on how long a busy server can make a call wait
+RENEW_BEFORE_SECONDS = 24 * 3600.0  # renew a world token this long before it expires
+RENEW_RETRY_SECONDS = 300.0  # wait after a failed renewal, so a bad key isn't tried on every call
+RENEW_AGAIN_SECONDS = 3600.0  # wait after a renewal, so a server that rejects every token gets few of them
+RENEW_TIMEOUT_SECONDS = 10.0
+STATE_LOCK_SECONDS = 20.0  # longer than one renewal by another process
 
 MEMORY_KINDS = ("decision", "preference", "person", "project", "finding", "correction")
 
@@ -230,20 +245,110 @@ _SCHEMAS = (
 )
 
 
-def _provision(control_url: str, platform_token: str, agent_label: str) -> tuple[str, str]:
-    """Create a world and mint a world token. Returns (world_id, world_token)."""
+class _WorldToken(NamedTuple):
+    """A minted world token. Never log it: its repr holds the secret."""
+
+    secret: str
+    uid: str
+    expires_at: str  # ISO 8601, or "" when the API doesn't say
+
+
+class _TokenRejected(Exception):
+    """The world token doesn't work and was not renewed. The message says how to replace it."""
+
+
+def _mint(control_url: str, platform_token: str, world_id: str, agent_label: str) -> _WorldToken:
+    """Mint a token for a world that exists."""
     safe = re.sub(r"[^a-zA-Z0-9_-]", "-", agent_label)[:40] or "agent"
+    minted = _http_json(f"{control_url}/v1/worlds/{world_id}/auth/tokens", method="POST", token=platform_token,
+                        body={"name": f"hermes-{safe}"}, timeout=RENEW_TIMEOUT_SECONDS)
+    token = (minted or {}).get("token", {})
+    if not token.get("token"):
+        raise RuntimeError("Wazoo token minting returned no secret")
+    return _WorldToken(token["token"], token.get("uid") or "", token.get("expiresAt") or "")
+
+
+def _provision(control_url: str, platform_token: str, agent_label: str) -> tuple[str, _WorldToken]:
+    """Create a world and mint a world token for it."""
     created = _http_json(f"{control_url}/v1/worlds", method="POST", token=platform_token,
                          body={"displayName": f"Hermes {agent_label}", "region": "auto"})
     world_id = (created or {}).get("world", {}).get("id")
     if not world_id:
         raise RuntimeError("Wazoo provisioning returned no world id")
-    minted = _http_json(f"{control_url}/v1/worlds/{world_id}/auth/tokens", method="POST", token=platform_token,
-                        body={"name": f"hermes-{safe}"})
-    world_token = (minted or {}).get("token", {}).get("token")
-    if not world_token:
-        raise RuntimeError("Wazoo token minting returned no secret")
-    return world_id, world_token
+    return world_id, _mint(control_url, platform_token, world_id, agent_label)
+
+
+def _failure(exc: Exception) -> str:
+    """Why a platform API call failed. Leaves out other messages: http.client puts a bad header, so the key, in its own."""
+    if isinstance(exc, HTTPError):
+        return f"the Wazoo platform API answered {exc.code}"
+    if isinstance(exc, (URLError, TimeoutError, ConnectionError)):
+        return "the Wazoo platform API can't be reached"
+    return f"the Wazoo platform API call failed ({type(exc).__name__})"
+
+
+def _expires_within(expires_at: str, seconds: float) -> bool:
+    """Whether a token expires in this many seconds. An unknown expiry is not near: a 401 will tell."""
+    try:
+        when = datetime.fromisoformat(expires_at.replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=timezone.utc)
+    return when.timestamp() - time.time() <= seconds
+
+
+@contextlib.contextmanager
+def _file_lock(path: Path) -> Iterator[None]:
+    """Hold a lock file across processes. The system releases it if the process dies.
+
+    Goes on without the lock when it can't be had: the cost is one extra token."""
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    except OSError:
+        yield
+        return
+    locked = False
+    deadline = time.monotonic() + STATE_LOCK_SECONDS
+    try:
+        while not locked and time.monotonic() < deadline:
+            try:
+                if fcntl:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                else:
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                locked = True
+            except (BlockingIOError, PermissionError):  # another process holds it
+                time.sleep(0.05)
+            except OSError:  # this file system has no locks
+                break
+        yield
+    finally:
+        if locked and not fcntl:
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        os.close(fd)
+
+
+def _write_private(path: Path, text: str) -> None:
+    """Replace a file in one step, so no reader sees half of it. Keeps its mode and owner; a new file is 0600."""
+    path = Path(os.path.realpath(path))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")  # 0600
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        if path.exists():
+            old = path.stat()
+            if hasattr(os, "chown") and (old.st_uid, old.st_gid) != (os.stat(temp).st_uid, os.stat(temp).st_gid):
+                with contextlib.suppress(OSError):  # only root may give a file away
+                    os.chown(temp, old.st_uid, old.st_gid)
+            os.chmod(temp, stat.S_IMODE(old.st_mode))
+        os.replace(temp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(temp)
+        raise
 
 
 class WazooMemoryProvider(MemoryProvider):
@@ -256,6 +361,13 @@ class WazooMemoryProvider(MemoryProvider):
         self._world_id = ""
         self._world_token = ""
         self._platform_token = ""
+        self._home = ""
+        self._token_expires_at = ""
+        self._own_token = False  # the plugin minted the token; one from WORLDS_TOKEN is the user's to replace
+        self._renew_lock = threading.Lock()
+        self._renew_after = 0.0  # time.monotonic() before which no token is minted
+        self._renew_problem = ""  # why not
+        self._logged: set[str] = set()  # token problems logged since the last good token
         self._session_id = ""
         self._agent_label = "agent"
         self._ready = False
@@ -330,7 +442,11 @@ class WazooMemoryProvider(MemoryProvider):
         self._data_url = (base.get("data_url") or DEFAULT_DATA_URL).rstrip("/")
         persisted = self._load_provisioned(home) if home else {}
         self._world_id = get_secret("WORLD_ID", "") or base.get("world_id", "") or persisted.get("world_id", "")
-        self._world_token = get_secret("WORLDS_TOKEN", "") or persisted.get("world_token", "")
+        user_token = get_secret("WORLDS_TOKEN", "")
+        self._world_token = user_token or persisted.get("world_token", "")
+        # WORLD_ID can point elsewhere than world.json: renew only the token of the world we use.
+        self._own_token = bool(not user_token and self._world_token and self._world_id == persisted.get("world_id"))
+        self._token_expires_at = persisted.get("expires_at", "") if self._own_token else ""
         self._platform_token = get_secret("WAZOO_API_KEY", "") or ""
         self._home = home
         # A token, or a configured custom endpoint + world (the server decides on auth).
@@ -371,39 +487,138 @@ class WazooMemoryProvider(MemoryProvider):
             if self._ready:
                 return True
             try:
-                world_id, world_token = _provision(self._control_url, self._platform_token, self._agent_label)
+                world_id, minted = _provision(self._control_url, self._platform_token, self._agent_label)
             except Exception as exc:
-                logger.debug("Wazoo provisioning failed: %s", exc)
+                logger.debug("Wazoo provisioning failed: %s", _failure(exc))
                 return False
-            self._world_id, self._world_token = world_id, world_token
-            self._ready = True
+            self._world_id = world_id
+            self._use_token(minted.secret, minted.expires_at)
+            self._own_token = self._ready = True
             # Persist the minted ids so restarts reuse the same world.
-            _quiet("persist ids", lambda: self._save_provisioned(self._home, world_id, world_token))
+            _quiet("persist ids", lambda: self._save_provisioned(self._home, world_id, *minted))
             return True
+
+    # -- requests and token renewal ---------------------------------------------
+
+    def _world_request(self, action: str, body: dict, timeout: float = 15.0) -> Any:
+        """POST to the world. A 401 is sent once more with a new token: worlds-api
+        checks the token before it does anything, so a write can't run twice."""
+        if self._own_token and _expires_within(self._token_expires_at, RENEW_BEFORE_SECONDS):
+            self._renew_early()
+        url = f"{self._data_url}/worlds/{self._world_id}/{action}"
+        token = self._world_token
+        try:
+            return _http_json(url, method="POST", token=token, body=body, timeout=timeout)
+        except HTTPError as exc:
+            if exc.code != 401 or not token:
+                raise
+        problem = self._renew(token, 0.0)
+        if not problem:
+            try:
+                return _http_json(url, method="POST", token=self._world_token, body=body, timeout=timeout)
+            except HTTPError as exc:
+                if exc.code != 401:
+                    raise
+            problem = "the new token was rejected too"
+        message = ("Wazoo rejected the world token: it expired (tokens last up to 30 days) or was revoked. "
+                   f"{self._replace_token_help(problem)}")
+        self._log_once(logging.ERROR, "rejected", message)
+        raise _TokenRejected(message)
+
+    def _renew_early(self) -> None:
+        if time.monotonic() < self._renew_after:
+            return
+        problem = self._renew(self._world_token, RENEW_BEFORE_SECONDS)
+        if problem:
+            self._log_once(logging.WARNING, "expiring", f"The Wazoo world token expires at {self._token_expires_at}. "
+                                                        f"{self._replace_token_help(problem)}")
+
+    def _renew(self, used: str, margin: float) -> str:
+        """Replace the token `used` with one for the same world. Returns "" or why that failed.
+
+        Another thread or process may have done it already, so look there before minting.
+        The old token is left to expire: another process can still be using it."""
+        with self._renew_lock:
+            if self._world_token != used:
+                return ""
+            if not self._own_token:
+                return "the plugin doesn't replace a token that you set"
+            lock = _file_lock(self._state_file(self._home).with_suffix(".lock")) if self._home else contextlib.nullcontext()
+            with lock:
+                saved = self._load_provisioned(self._home) if self._home else {}
+                if (saved.get("world_id") == self._world_id and saved.get("world_token", used) != used
+                        and not _expires_within(saved.get("expires_at", ""), margin)):
+                    self._use_token(saved["world_token"], saved.get("expires_at", ""))
+                    return ""
+                if not self._platform_token:
+                    return "WAZOO_API_KEY is not set"
+                if time.monotonic() < self._renew_after:
+                    return self._renew_problem
+                try:
+                    minted = _mint(self._control_url, self._platform_token, self._world_id, self._agent_label)
+                except Exception as exc:
+                    self._renew_problem = _failure(exc)
+                    self._renew_after = time.monotonic() + RENEW_RETRY_SECONDS
+                    return self._renew_problem
+                self._use_token(minted.secret, minted.expires_at)
+                self._renew_problem = "the last new token was rejected too"
+                self._renew_after = time.monotonic() + RENEW_AGAIN_SECONDS
+                if saved.get("world_id", self._world_id) == self._world_id:  # else the file is about another world now
+                    try:
+                        self._save_provisioned(self._home, self._world_id, *minted)
+                    except OSError as exc:
+                        logger.warning("Wazoo renewed the world token but could not save it to world.json (%s)",
+                                       type(exc).__name__)
+                return ""
+
+    def _use_token(self, secret: str, expires_at: str) -> None:
+        self._world_token, self._token_expires_at = secret, expires_at
+        self._logged.clear()
+
+    def _replace_token_help(self, problem: str) -> str:
+        where = "in the Wazoo console" if self._data_url == DEFAULT_DATA_URL else "where your worlds endpoint gets its keys"
+        by_hand = f"create a token for world {self._world_id} {where}, set it as WORLDS_TOKEN and restart Hermes."
+        if not self._own_token:
+            return f"To replace it, {by_hand}"
+        if not self._platform_token:
+            return ("The plugin can't renew it because WAZOO_API_KEY is not set. Set WAZOO_API_KEY and restart Hermes "
+                    f"to renew it for the same world, or {by_hand}")
+        return f"Renewing it failed: {problem}. Check WAZOO_API_KEY, or {by_hand}"
+
+    def _log_once(self, level: int, key: str, message: str) -> None:
+        with self._renew_lock:
+            if key in self._logged:
+                return
+            self._logged.add(key)
+        logger.log(level, "%s", message)
 
     _STATE_PATH = "wazoo/world.json"
 
     def _state_file(self, hermes_home: str) -> Path:
         return Path(hermes_home) / self._STATE_PATH
 
-    def _save_provisioned(self, hermes_home: str, world_id: str, world_token: str) -> None:
+    def _save_provisioned(self, hermes_home: str, world_id: str, world_token: str,
+                          token_uid: str = "", expires_at: str = "") -> None:
         """Persist the provisioned ids in the plugin's own file (0600), NOT the
         profile .env: credentials belong in scoped secrets or here, and hand-
-        editing shared dotfiles from a plugin is out of bounds."""
-        path = self._state_file(hermes_home)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        payload = json.dumps({"world_id": world_id, "world_token": world_token}, indent=2) + "\n"
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(payload)
+        editing shared dotfiles from a plugin is out of bounds. Keeps fields it
+        doesn't know."""
+        if not hermes_home:
+            return
+        state = self._read_state(hermes_home)
+        state.update(world_id=world_id, world_token=world_token, token_uid=token_uid, expires_at=expires_at)
+        _write_private(self._state_file(hermes_home), json.dumps(state, indent=2) + "\n")
 
     def _load_provisioned(self, hermes_home: str) -> dict[str, str]:
-        path = self._state_file(hermes_home)
+        state = self._read_state(hermes_home)
+        return {k: str(state[k]) for k in ("world_id", "world_token", "expires_at") if state.get(k)}
+
+    def _read_state(self, hermes_home: str) -> dict[str, Any]:
         try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-            return {k: str(data[k]) for k in ("world_id", "world_token") if data.get(k)}
-        except (OSError, ValueError, KeyError):
+            data = json.loads(self._state_file(hermes_home).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
             return {}
+        return data if isinstance(data, dict) else {}
 
     # -- system prompt and recall ----------------------------------------------
 
@@ -426,11 +641,8 @@ class WazooMemoryProvider(MemoryProvider):
         self._start_prefetch(query, session_id)
 
     def _start_prefetch(self, query: str, session_id: str) -> None:
-        world_id, token, data_url = self._world_id, self._world_token, self._data_url
-
         def fetch() -> tuple[str, int]:
-            data = _http_json(f"{data_url}/worlds/{world_id}/search", method="POST", token=token,
-                              body={"query": query[:512], "limit": 5})
+            data = self._world_request("search", {"query": query[:512], "limit": 5})
             results = _search_results(data)
             lines = []
             for r in results[:5]:
@@ -469,8 +681,7 @@ class WazooMemoryProvider(MemoryProvider):
             return ""
         if not text:
             try:
-                data = _http_json(f"{self._data_url}/worlds/{self._world_id}/search", method="POST",
-                                  token=self._world_token, body={"query": query[:512], "limit": 5}, timeout=6.0)
+                data = self._world_request("search", {"query": query[:512], "limit": 5}, timeout=6.0)
                 results = _search_results(data)
                 lines = [f"- {r.get('content')}" for r in results[:5] if r.get("content")]
                 text, count = ("\n".join(lines), len(lines)) if lines else ("", 0)
@@ -523,8 +734,7 @@ class WazooMemoryProvider(MemoryProvider):
             if not query:
                 return {"error": "query is required"}
             top_k = max(1, min(int(args.get("top_k", 5) or 5), 25))
-            data = _http_json(f"{self._data_url}/worlds/{self._world_id}/search", method="POST",
-                              token=self._world_token, body={"query": query, "limit": top_k})
+            data = self._world_request("search", {"query": query, "limit": top_k})
             results = [{"content": r.get("content"), "subject": r.get("subject"), "score": r.get("score")}
                        for r in _search_results(data)]
             return {"results": results}
@@ -533,8 +743,7 @@ class WazooMemoryProvider(MemoryProvider):
             query = str(args.get("query", "")).strip()
             if not query:
                 return {"error": "query is required"}
-            data = _http_json(f"{self._data_url}/worlds/{self._world_id}/sparql", method="POST",
-                              token=self._world_token, body={"query": query})
+            data = self._world_request("sparql", {"query": query})
             bindings = (data or {}).get("results", {}).get("bindings") or []
             vars_ = (data or {}).get("head", {}).get("vars") or []
             rows = [{v: b[v]["value"] for v in vars_ if v in b} for b in bindings]
@@ -555,8 +764,7 @@ class WazooMemoryProvider(MemoryProvider):
         if tool_name == "wazoo_memories":
             kind = str(args.get("kind", "")).strip()
             limit = max(1, min(int(args.get("limit", 20) or 20), 100))
-            data = _http_json(f"{self._data_url}/worlds/{self._world_id}/sparql", method="POST",
-                              token=self._world_token, body={"query": _memories_query(kind, limit)})
+            data = self._world_request("sparql", {"query": _memories_query(kind, limit)})
             bindings = (data or {}).get("results", {}).get("bindings") or []
             rows = [{"kind": b.get("kind", {}).get("value"),
                      "statement": b.get("statement", {}).get("value"),
@@ -582,9 +790,7 @@ class WazooMemoryProvider(MemoryProvider):
             _quiet("memory mirror", lambda: self._import(_memory_turtle(kind, content.strip(), previous.strip())))
 
     def _import(self, turtle: str) -> dict:
-        url = f"{self._data_url}/worlds/{self._world_id}/import"
-        data = _http_json(url, method="POST", token=self._world_token,
-                          body={"data": turtle, "contentType": "text/turtle"})
+        data = self._world_request("import", {"data": turtle, "contentType": "text/turtle"})
         imported = (data or {}).get("imported") or (data or {})
         # Search indexing is not required for SPARQL; skip reindex to keep writes fast.
         return {"quads": imported.get("quads", 0), "chunks": imported.get("chunks", 0)}
