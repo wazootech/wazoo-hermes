@@ -52,6 +52,8 @@ Three paths, all through `hermes memory setup wazoo` (or Hermes secrets):
   world token, and persists both to `$HERMES_HOME/wazoo/world.json` (mode
   0600). Explicit `WORLDS_TOKEN` / `WORLD_ID` secrets always win over the
   state file.
+  Keep the key set: the plugin needs it to
+  [renew the world token](#when-a-world-token-expires).
 - **Self-hosted:** set `data_url` to your own worlds endpoint (for example
   `http://localhost:8787`) and `world_id`. No Wazoo account involved. The
   provider sends `WORLDS_TOKEN` when one is set and no `Authorization`
@@ -70,6 +72,23 @@ Optional config keys: `data_url` (default `https://data.wazoo.dev`),
 `world_id`. `hermes memory setup wazoo` saves them to
 `$HERMES_HOME/wazoo/config.json`, which overrides a hand-written
 `memory.wazoo` section in `config.yaml`. Tokens are never written there.
+
+### When a world token expires
+
+World tokens from Wazoo last up to 30 days. What happens next depends on where
+the token came from:
+
+- **The plugin created it** (`world.json`) and `WAZOO_API_KEY` is set: the plugin
+  gets a new token for the same world, in the last day before the old one expires
+  or when Wazoo rejects it. Your memories stay as they are.
+- **The plugin created it** and `WAZOO_API_KEY` is no longer set: set it again
+  and restart Hermes. A world token can't renew itself.
+- **You set `WORLDS_TOKEN`**: the plugin never replaces it, even when
+  `WAZOO_API_KEY` is set. Create a new token for the same world in the Wazoo
+  console, set it as `WORLDS_TOKEN` and restart Hermes.
+
+When the plugin can't renew a token, the tools return an error that says what to
+do, and the Hermes log has it once.
 
 ## Why an RDF graph for agent memory
 

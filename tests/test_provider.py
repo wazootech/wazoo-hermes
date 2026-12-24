@@ -224,7 +224,7 @@ class TestProvisioning(unittest.TestCase):
                        ("/v1/worlds", {"world": {"id": "w_new"}})])
         with mock.patch.object(wz._urlrequest, "urlopen", s):
             world_id, token = wz._provision("https://api.test", "wzp_key", "hermes main")
-        self.assertEqual((world_id, token), ("w_new", "wzw_new"))
+        self.assertEqual((world_id, token.secret), ("w_new", "wzw_new"))
         body1 = json.loads(s.calls[0][2])
         self.assertEqual(body1, {"displayName": "Hermes hermes main", "region": "auto"})
 

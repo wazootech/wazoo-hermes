@@ -22,7 +22,7 @@ READS = {
     "worlds-api POST /worlds/{worldId}/import": ["imported.quads", "imported.chunks"],
     "worlds-api POST /worlds/{worldId}/sparql": ["head.vars", "results.bindings"],
     "wazoo-api POST /v1/worlds": ["world.id"],
-    "wazoo-api POST /v1/worlds/{worldId}/auth/tokens": ["token.token"],
+    "wazoo-api POST /v1/worlds/{worldId}/auth/tokens": ["token.token", "token.uid", "token.expiresAt"],
 }
 # Fields the API returns but its spec does not declare. Each names its issue;
 # the test fails once the spec catches up, so the entry gets removed.
