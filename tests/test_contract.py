@@ -17,7 +17,8 @@ SUBSET = json.loads((Path(__file__).parent / "fixtures" / "openapi_subset.json")
 
 # Response fields the provider reads, per operation (dotted; [] = array items).
 READS = {
-    "worlds-api POST /worlds/{worldId}/search": ["results[].content", "results[].subject", "results[].score"],
+    "worlds-api POST /worlds/{worldId}/search": ["results[].content", "results[].subject", "results[].predicate",
+                                                "results[].score"],
     "worlds-api POST /worlds/{worldId}/import": ["imported.quads", "imported.chunks"],
     "worlds-api POST /worlds/{worldId}/sparql": ["head.vars", "results.bindings"],
     "wazoo-api POST /v1/worlds": ["world.id"],

@@ -78,22 +78,49 @@ about X" is one query, retractions are recorded instead of overwritten, and
 structural questions ("list every decision from November") are answerable
 exactly, not by vibes. Text search still works for the fuzzy cases.
 
-```
+Memories can be stored in two sets of terms. The plugin writes `wz:` terms, and
+reads those and the [shared Wazoo vocabulary](https://schema.wazoo.dev/), which
+later versions will write. So match both in your own queries. Use `UNION`: a
+property path such as `wz:statement|schema:text` is slow on a large world.
+
+```sparql
 PREFIX wz: <https://wazoo.dev/vocab#>
-SELECT ?kind ?statement ?when WHERE {
-  ?m a ?kind ; wz:statement ?statement ; wz:recordedAt ?when .
+PREFIX wazoo: <https://schema.wazoo.dev/>
+PREFIX schema: <https://schema.org/>
+SELECT DISTINCT ?statement ?when WHERE {
+  { ?m a wz:decision ; wz:statement ?statement ; wz:recordedAt ?when }
+  UNION
+  { ?m a wazoo:DecisionMemory ; schema:text ?statement ; schema:dateCreated ?when }
 } ORDER BY DESC(?when) LIMIT 20
+```
+
+A correction holds the outdated text in `wz:supersedesStatement`, or points to
+the outdated memory with `dcterms:replaces`:
+
+```sparql
+PREFIX wz: <https://wazoo.dev/vocab#>
+PREFIX wazoo: <https://schema.wazoo.dev/>
+PREFIX schema: <https://schema.org/>
+PREFIX dcterms: <http://purl.org/dc/terms/>
+SELECT DISTINCT ?statement ?replaced WHERE {
+  { ?m a wz:correction ; wz:statement ?statement ; wz:supersedesStatement ?replaced }
+  UNION
+  { ?m a wazoo:CorrectionMemory ; schema:text ?statement ; dcterms:replaces ?older .
+    { ?older wz:statement ?replaced } UNION { ?older schema:text ?replaced } }
+}
 ```
 
 ## Development
 
 ```
+python3 -m pip install --require-hashes -r tests/requirements.txt   # in a virtual environment
 python3 -m unittest discover tests     # unit + OpenAPI contract tests
 python3 tests/sync_openapi.py          # refresh the OpenAPI subset fixture
 ```
 
 The test suite stubs the Hermes host modules, so it runs without a Hermes
-install. HTTP is scripted per test, so the tests make no network calls.
+install. HTTP is scripted per test, or answered by an in-memory graph, so the
+tests make no network calls.
 
 The provider talks to worlds-api and wazoo-api over plain HTTP, with no
 generated client. `tests/test_contract.py` checks every request body and every
