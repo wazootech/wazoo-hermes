@@ -64,6 +64,13 @@
                   ],
                   "type": "string"
                 },
+                "storageLocation": {
+                  "enum": [
+                    "WAZOO",
+                    "CLOUDFLARE"
+                  ],
+                  "type": "string"
+                },
                 "updateTime": {
                   "type": "string"
                 }
@@ -93,6 +100,19 @@
         "properties": {
           "name": {
             "type": "string"
+          },
+          "scopes": {
+            "items": {
+              "enum": [
+                "data:read",
+                "data:write"
+              ],
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "ttlSeconds": {
+            "type": "integer"
           }
         },
         "type": "object"
@@ -105,6 +125,9 @@
             "token": {
               "properties": {
                 "createTime": {
+                  "type": "string"
+                },
+                "expiresAt": {
                   "type": "string"
                 },
                 "name": {
@@ -132,6 +155,7 @@
               "required": [
                 "uid",
                 "name",
+                "expiresAt",
                 "token"
               ],
               "type": "object"
@@ -155,8 +179,14 @@
           "data": {
             "type": "string"
           },
+          "document": {
+            "type": "string"
+          },
           "source": {
             "type": "string"
+          },
+          "vectors": {
+            "type": "boolean"
           }
         },
         "required": [
