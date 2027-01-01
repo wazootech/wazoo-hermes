@@ -13,6 +13,9 @@
           "ownerEmail": {
             "type": "string"
           },
+          "provenance": {
+            "type": "boolean"
+          },
           "region": {
             "type": "string"
           }
@@ -61,13 +64,6 @@
                     "ACTIVE",
                     "SUSPENDED",
                     "DELETED"
-                  ],
-                  "type": "string"
-                },
-                "storageLocation": {
-                  "enum": [
-                    "WAZOO",
-                    "CLOUDFLARE"
                   ],
                   "type": "string"
                 },
@@ -213,6 +209,12 @@
                 "chunks"
               ],
               "type": "object"
+            },
+            "sourceIgnored": {
+              "enum": [
+                true
+              ],
+              "type": "boolean"
             },
             "warningCount": {
               "type": "integer"
